@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,7 +13,6 @@ import (
 
 	"github.com/c4pt0r/agfs/agfs-server/pkg/filesystem"
 	"github.com/c4pt0r/agfs/agfs-server/pkg/plugin"
-	"github.com/c4pt0r/agfs/agfs-server/pkg/plugin/config"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 )
@@ -43,23 +42,11 @@ const (
 //   - memory (default): In-memory storage
 //   - tidb: TiDB database storage with TLS support
 //   - sqlite: SQLite database storage
+//   - pgsql: PostgreSQL database storage
 type QueueFSPlugin struct {
 	backend  QueueBackend
 	mu       sync.RWMutex // Protects backend operations
 	metadata plugin.PluginMetadata
-}
-
-// Queue represents a single message queue (for memory backend)
-type Queue struct {
-	messages        []QueueMessage
-	mu              sync.Mutex
-	lastEnqueueTime time.Time // Tracks the timestamp of the most recently enqueued message
-}
-
-type QueueMessage struct {
-	ID        string    `json:"id"`
-	Data      string    `json:"data"`
-	Timestamp time.Time `json:"timestamp"`
 }
 
 // NewQueueFSPlugin creates a new queue plugin
@@ -79,74 +66,16 @@ func (q *QueueFSPlugin) Name() string {
 }
 
 func (q *QueueFSPlugin) Validate(cfg map[string]interface{}) error {
-	// Allowed configuration keys
-	allowedKeys := []string{
-		"backend", "mount_path",
-		// Database-related keys
-		"db_path", "dsn", "user", "password", "host", "port", "database",
-		"enable_tls", "tls_server_name", "tls_skip_verify",
-	}
-	if err := config.ValidateOnlyKnownKeys(cfg, allowedKeys); err != nil {
-		return err
-	}
-
-	// Validate backend type
-	backendType := config.GetStringConfig(cfg, "backend", "memory")
-	validBackends := map[string]bool{
-		"memory":  true,
-		"tidb":    true,
-		"mysql":   true,
-		"sqlite":  true,
-		"sqlite3": true,
-	}
-	if !validBackends[backendType] {
-		return fmt.Errorf("unsupported backend: %s (valid options: memory, tidb, mysql, sqlite)", backendType)
-	}
-
-	// Validate database-related parameters if backend is not memory
-	if backendType != "memory" {
-		for _, key := range []string{"db_path", "dsn", "user", "password", "host", "database", "tls_server_name"} {
-			if err := config.ValidateStringType(cfg, key); err != nil {
-				return err
-			}
-		}
-
-		for _, key := range []string{"port"} {
-			if err := config.ValidateIntType(cfg, key); err != nil {
-				return err
-			}
-		}
-
-		for _, key := range []string{"enable_tls", "tls_skip_verify"} {
-			if err := config.ValidateBoolType(cfg, key); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return validateQueueFSConfig(cfg)
 }
 
 func (q *QueueFSPlugin) Initialize(cfg map[string]interface{}) error {
-	backendType := config.GetStringConfig(cfg, "backend", "memory")
-
-	// Create appropriate backend
-	var backend QueueBackend
-	var err error
-
-	switch backendType {
-	case "memory":
-		backend = NewMemoryBackend()
-	case "sqlite", "sqlite3":
-		backend = NewSQLiteQueueBackend()
-	case "tidb", "mysql":
-		backend = NewTiDBBackend()
-	default:
-		return fmt.Errorf("unsupported backend: %s", backendType)
+	backend, backendType, err := newQueueBackendFromConfig(cfg)
+	if err != nil {
+		return err
 	}
 
-	// Initialize backend
-	if err = backend.Initialize(cfg); err != nil {
+	if err := backend.Initialize(cfg); err != nil {
 		return fmt.Errorf("failed to initialize %s backend: %w", backendType, err)
 	}
 
@@ -207,44 +136,57 @@ NESTED QUEUES:
 BACKENDS:
 
   Memory Backend (default):
-  [plugins.queuefs]
-  enabled = true
-  path = "/queuefs"
-  # No additional config needed for memory backend
+    [plugins.queuefs]
+    enabled = true
+    path = "/queuefs"
+    # No additional config needed for memory backend
 
   SQLite Backend:
-  [plugins.queuefs]
-  enabled = true
-  path = "/queuefs"
+    [plugins.queuefs]
+    enabled = true
+    path = "/queuefs"
 
     [plugins.queuefs.config]
     backend = "sqlite"
     db_path = "queue.db"
 
+  PostgreSQL Backend (local):
+    [plugins.queuefs]
+    enabled = true
+    path = "/queuefs"
+
+    [plugins.queuefs.config]
+    backend = "pgsql"
+    host = "127.0.0.1"
+    port = 5432
+    user = "postgres"
+    password = ""
+    database = "queuedb"
+
   TiDB Backend (local):
-  [plugins.queuefs]
-  enabled = true
-  path = "/queuefs"
+    [plugins.queuefs]
+    enabled = true
+    path = "/queuefs"
 
     [plugins.queuefs.config]
     backend = "tidb"
     host = "127.0.0.1"
-    port = "4000"
+    port = 4000
     user = "root"
     password = ""
     database = "queuedb"
 
   TiDB Cloud Backend (with TLS):
-  [plugins.queuefs]
-  enabled = true
-  path = "/queuefs"
+    [plugins.queuefs]
+    enabled = true
+    path = "/queuefs"
 
     [plugins.queuefs.config]
     backend = "tidb"
     user = "3YdGXuXNdAEmP1f.root"
     password = "your_password"
     host = "gateway01.us-west-2.prod.aws.tidbcloud.com"
-    port = "4000"
+    port = 4000
     database = "queuedb"
     enable_tls = true
     tls_server_name = "gateway01.us-west-2.prod.aws.tidbcloud.com"
@@ -278,6 +220,7 @@ EXAMPLES:
 BACKEND COMPARISON:
   - memory: Fastest, no persistence, lost on restart
   - sqlite: Good for single server, persistent, file-based
+  - pgsql: Good for local and server deployments, persistent, transactional
   - tidb: Best for production, distributed, scalable, persistent
 `
 }
@@ -289,7 +232,7 @@ func (q *QueueFSPlugin) GetConfigParams() []plugin.ConfigParameter {
 			Type:        "string",
 			Required:    false,
 			Default:     "memory",
-			Description: "Queue backend (memory, tidb, mysql, sqlite, sqlite3)",
+			Description: "Queue backend (memory, tidb, mysql, pgsql, postgres, sqlite, sqlite3)",
 		},
 		{
 			Name:        "db_path",
@@ -304,6 +247,13 @@ func (q *QueueFSPlugin) GetConfigParams() []plugin.ConfigParameter {
 			Required:    false,
 			Default:     "",
 			Description: "Database connection string (DSN)",
+		},
+		{
+			Name:        "admin_dsn",
+			Type:        "string",
+			Required:    false,
+			Default:     "",
+			Description: "Administrative DSN used to create the target database when it does not exist",
 		},
 		{
 			Name:        "user",
@@ -386,24 +336,23 @@ var queueOperations = map[string]bool{
 	"peek":    true,
 	"size":    true,
 	"clear":   true,
-	"ack":     true, // write message_id to confirm processing complete (at-least-once delivery)
 }
 
 // parseQueuePath parses a path like "/queue_name/operation" or "/dir/queue_name/operation"
 // Returns (queueName, operation, isDir, error)
-func parseQueuePath(p string) (queueName string, operation string, isDir bool, err error) {
+func parseQueuePath(path string) (queueName string, operation string, isDir bool, err error) {
 	// Clean the path
-	p = path.Clean(p)
+	path = filepath.Clean(path)
 
-	if p == "/" || p == "." {
+	if path == "/" || path == "." {
 		return "", "", true, nil
 	}
 
 	// Remove leading slash
-	p = strings.TrimPrefix(p, "/")
+	path = strings.TrimPrefix(path, "/")
 
 	// Split path into components
-	parts := strings.Split(p, "/")
+	parts := strings.Split(path, "/")
 
 	if len(parts) == 0 {
 		return "", "", true, nil
@@ -520,7 +469,7 @@ func (qfs *queueFS) Read(path string, offset int64, size int64) ([]byte, error) 
 	}
 
 	if operation == "" {
-		return nil, filesystem.NewNotFoundError("read", path)
+		return nil, fmt.Errorf("no such file: %s", path)
 	}
 
 	var data []byte
@@ -532,11 +481,11 @@ func (qfs *queueFS) Read(path string, offset int64, size int64) ([]byte, error) 
 		data, err = qfs.peek(queueName)
 	case "size":
 		data, err = qfs.size(queueName)
-	case "enqueue", "clear", "ack":
+	case "enqueue", "clear":
 		// Write-only files
 		return []byte(""), fmt.Errorf("permission denied: %s is write-only", path)
 	default:
-		return nil, filesystem.NewNotFoundError("read", path)
+		return nil, fmt.Errorf("no such file: %s", path)
 	}
 
 	if err != nil {
@@ -576,12 +525,6 @@ func (qfs *queueFS) Write(path string, data []byte, offset int64, flags filesyst
 			return 0, err
 		}
 		return 0, nil
-	case "ack":
-		msgID := strings.TrimSpace(string(data))
-		if err := qfs.ackMessage(queueName, msgID); err != nil {
-			return 0, err
-		}
-		return int64(len(data)), nil
 	default:
 		return 0, fmt.Errorf("cannot write to: %s", path)
 	}
@@ -763,8 +706,8 @@ func (qfs *queueFS) getQueueControlFiles(queueName string, now time.Time) ([]fil
 	return files, nil
 }
 
-func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
-	if p == "/" {
+func (qfs *queueFS) Stat(path string) (*filesystem.FileInfo, error) {
+	if path == "/" {
 		return &filesystem.FileInfo{
 			Name:    "/",
 			Size:    0,
@@ -781,7 +724,7 @@ func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
 	}
 
 	// Special case: README at root
-	if p == "/README" {
+	if path == "/README" {
 		readme := qfs.plugin.GetReadme()
 		return &filesystem.FileInfo{
 			Name:    "README",
@@ -793,7 +736,7 @@ func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
 		}, nil
 	}
 
-	queueName, operation, isDir, err := parseQueuePath(p)
+	queueName, operation, isDir, err := parseQueuePath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -802,7 +745,7 @@ func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
 
 	// Directory stat
 	if isDir {
-		name := path.Base(p)
+		name := filepath.Base(path)
 		if name == "." || name == "/" {
 			name = "/"
 		}
@@ -832,7 +775,7 @@ func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
 			}
 			if !hasChildren {
 				qfs.plugin.mu.RUnlock()
-				return nil, filesystem.NewNotFoundError("stat", p)
+				return nil, fmt.Errorf("no such file or directory: %s", path)
 			}
 		}
 		qfs.plugin.mu.RUnlock()
@@ -849,11 +792,11 @@ func (qfs *queueFS) Stat(p string) (*filesystem.FileInfo, error) {
 
 	// Control file stat
 	if operation == "" {
-		return nil, filesystem.NewNotFoundError("stat", p)
+		return nil, fmt.Errorf("no such file: %s", path)
 	}
 
 	mode := uint32(0644)
-	if operation == "enqueue" || operation == "clear" || operation == "ack" {
+	if operation == "enqueue" || operation == "clear" {
 		mode = 0222
 	} else {
 		mode = 0444
@@ -891,6 +834,14 @@ func (qfs *queueFS) Rename(oldPath, newPath string) error {
 
 func (qfs *queueFS) Chmod(path string, mode uint32) error {
 	return fmt.Errorf("cannot change permissions in queuefs service")
+}
+
+// Truncate is a no-op for queuefs since control files are virtual and don't have traditional file sizes
+// This allows shell redirections (which attempt to truncate before writing) to work properly
+func (qfs *queueFS) Truncate(path string, size int64) error {
+	// Silently succeed - truncate doesn't make sense for queue control files
+	// but we allow it to support common shell operations like `echo "data" > /queuefs/queue/enqueue`
+	return nil
 }
 
 func (qfs *queueFS) Open(path string) (io.ReadCloser, error) {
@@ -1001,13 +952,6 @@ func (qfs *queueFS) clear(queueName string) error {
 	return qfs.plugin.backend.Clear(queueName)
 }
 
-func (qfs *queueFS) ackMessage(queueName string, msgID string) error {
-	qfs.plugin.mu.Lock()
-	defer qfs.plugin.mu.Unlock()
-
-	return qfs.plugin.backend.Ack(queueName, msgID)
-}
-
 // Ensure QueueFSPlugin implements ServicePlugin
 var _ plugin.ServicePlugin = (*QueueFSPlugin)(nil)
 var _ filesystem.FileSystem = (*queueFS)(nil)
@@ -1029,15 +973,16 @@ type queueFileHandle struct {
 	// For dequeue/peek: cached message data (read once, return from cache)
 	readBuffer []byte
 	readDone   bool
+	readPos    int64 // Current position for sequential Read() calls
 
 	mu sync.Mutex
 }
 
 // handleManager manages open handles for queueFS
 type handleManager struct {
-	handles  map[int64]*queueFileHandle
-	nextID   int64
-	mu       sync.Mutex
+	handles map[int64]*queueFileHandle
+	nextID  int64
+	mu      sync.Mutex
 }
 
 // Global handle manager for queueFS (per plugin instance would be better, but keeping it simple)
@@ -1129,7 +1074,44 @@ func (h *queueFileHandle) Flags() filesystem.OpenFlag {
 }
 
 func (h *queueFileHandle) Read(buf []byte) (int, error) {
-	return h.ReadAt(buf, 0)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	// For dequeue/peek: fetch data once and cache it
+	if !h.readDone {
+		var data []byte
+		var err error
+
+		switch h.operation {
+		case "dequeue":
+			data, err = h.qfs.dequeue(h.queueName)
+		case "peek":
+			data, err = h.qfs.peek(h.queueName)
+		case "size":
+			data, err = h.qfs.size(h.queueName)
+		case "enqueue", "clear":
+			// These are write-only operations
+			return 0, io.EOF
+		default:
+			return 0, fmt.Errorf("unsupported read operation: %s", h.operation)
+		}
+
+		if err != nil {
+			return 0, err
+		}
+
+		h.readBuffer = data
+		h.readDone = true
+	}
+
+	// Return from cache, tracking position for sequential reads
+	if h.readPos >= int64(len(h.readBuffer)) {
+		return 0, io.EOF
+	}
+
+	n := copy(buf, h.readBuffer[h.readPos:])
+	h.readPos += int64(n)
+	return n, nil
 }
 
 func (h *queueFileHandle) ReadAt(buf []byte, offset int64) (int, error) {
